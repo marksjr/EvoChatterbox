@@ -20,6 +20,7 @@ The application keeps inference local. Text and reference audio are processed on
 
 - Local web interface
 - English standard backend plus multilingual backend for supported non-English languages
+- Optional Turbo engine (`engine=en-turbo`): 350M English model with 1-step decoder and paralinguistic tags (`[laugh]`, `[chuckle]`, `[cough]`)
 - Multiple supported languages including English, Portuguese, Spanish, French, German, Japanese, Arabic, Dutch, Danish, Norwegian, and more
 - 23 emotion presets
 - Three quality modes: `ultra`, `max`, `fast`

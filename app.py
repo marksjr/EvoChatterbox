@@ -16,10 +16,12 @@ STATIC_DIR = BASE_DIR / "static"
 OUTPUT_DIR = BASE_DIR / "output"
 CACHE_DIR = BASE_DIR / ".cache"
 MULTILINGUAL_DIR = CACHE_DIR / "multilingual"
+TURBO_DIR = CACHE_DIR / "turbo"
 PKUSEG_DIR = CACHE_DIR / "pkuseg"
 OUTPUT_DIR.mkdir(exist_ok=True)
 CACHE_DIR.mkdir(exist_ok=True)
 MULTILINGUAL_DIR.mkdir(exist_ok=True)
+TURBO_DIR.mkdir(exist_ok=True)
 PKUSEG_DIR.mkdir(exist_ok=True)
 
 os.environ.setdefault("HF_HOME", str(CACHE_DIR / "huggingface"))
@@ -32,6 +34,7 @@ import torchaudio as ta
 from chatterbox.models.s3gen import S3GEN_SR
 from chatterbox.mtl_tts import ChatterboxMultilingualTTS, SUPPORTED_LANGUAGES
 from chatterbox.tts import ChatterboxTTS
+from chatterbox.tts_turbo import ChatterboxTurboTTS
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -51,6 +54,8 @@ _tts_model = None
 _tts_model_lock = Lock()
 _multilingual_model = None
 _multilingual_model_lock = Lock()
+_turbo_model = None
+_turbo_model_lock = Lock()
 MAX_CHUNK_CHARS = 220
 ULTRA_CHUNK_CHARS = 140
 CHUNK_SILENCE_MS = 140
@@ -62,6 +67,11 @@ QUALITY_MODE_OPTIONS = [
     {"id": "fast", "label": "Direct processing"},
 ]
 VALID_QUALITY_MODES = {mode["id"] for mode in QUALITY_MODE_OPTIONS}
+ENGINE_OPTIONS = [
+    {"id": "auto", "label": "Standard + Multilingual"},
+    {"id": "en-turbo", "label": "Turbo (English)"},
+]
+VALID_ENGINES = {engine["id"] for engine in ENGINE_OPTIONS}
 LANGUAGE_VARIANTS = [
     {
         "id": "pt-br",
@@ -257,14 +267,49 @@ def get_multilingual_model() -> ChatterboxMultilingualTTS:
     return _multilingual_model
 
 
+def get_turbo_model() -> ChatterboxTurboTTS:
+    global _turbo_model
+
+    if _turbo_model is None:
+        with _turbo_model_lock:
+            if _turbo_model is None:
+                ckpt_dir = Path(
+                    snapshot_download(
+                        repo_id="ResembleAI/chatterbox-turbo",
+                        repo_type="model",
+                        revision="main",
+                        allow_patterns=[
+                            "ve.safetensors",
+                            "t3_turbo_v1.safetensors",
+                            "s3gen_meanflow.safetensors",
+                            "conds.pt",
+                            "vocab.json",
+                            "merges.txt",
+                            "tokenizer_config.json",
+                            "added_tokens.json",
+                            "special_tokens_map.json",
+                        ],
+                        local_dir=TURBO_DIR,
+                        token=os.getenv("HF_TOKEN"),
+                    )
+                )
+                _turbo_model = ChatterboxTurboTTS.from_local(ckpt_dir, resolve_device())
+    return _turbo_model
+
+
 def normalize_language_id(language_id: str) -> tuple[str, str]:
     requested_language_id = language_id.strip().lower() or "en"
     model_language_id = LANGUAGE_ALIASES.get(requested_language_id, requested_language_id)
     return requested_language_id, model_language_id
 
 
-def resolve_generation_backend(language_id: str) -> tuple[object, str]:
+def resolve_generation_backend(language_id: str, engine: str = "auto") -> tuple[object, str]:
     _, model_language_id = normalize_language_id(language_id)
+
+    if engine == "en-turbo":
+        if model_language_id != "en":
+            raise HTTPException(status_code=400, detail="Turbo engine supports English only.")
+        return get_turbo_model(), "turbo"
 
     if model_language_id == "en":
         return get_tts_model(), "standard"
@@ -281,6 +326,14 @@ def validate_quality_mode(quality_mode: str) -> str:
         allowed_modes = ", ".join(sorted(VALID_QUALITY_MODES))
         raise HTTPException(status_code=400, detail=f"Invalid quality mode. Use: {allowed_modes}.")
     return normalized_mode
+
+
+def validate_engine(engine: str) -> str:
+    normalized_engine = engine.strip().lower() or "auto"
+    if normalized_engine not in VALID_ENGINES:
+        allowed_engines = ", ".join(sorted(VALID_ENGINES))
+        raise HTTPException(status_code=400, detail=f"Invalid engine. Use: {allowed_engines}.")
+    return normalized_engine
 
 
 def validate_generation_controls(exaggeration: float, cfg_weight: float, temperature: float) -> None:
@@ -414,6 +467,7 @@ def config() -> JSONResponse:
             "default_language": "en",
             "languages": build_language_options(),
             "quality_modes": QUALITY_MODE_OPTIONS,
+            "engines": ENGINE_OPTIONS,
             "audio_prompt_max_mb": MAX_AUDIO_PROMPT_BYTES // (1024 * 1024),
         }
     )
@@ -424,6 +478,7 @@ async def generate_audio(
     request: Request,
     text: str = Form(...),
     language_id: str = Form("en"),
+    engine: str = Form("auto"),
     quality_mode: str = Form(DEFAULT_QUALITY_MODE),
     exaggeration: float = Form(0.5),
     cfg_weight: float = Form(0.5),
@@ -435,10 +490,11 @@ async def generate_audio(
         raise HTTPException(status_code=400, detail="Text is empty.")
 
     quality_mode = validate_quality_mode(quality_mode)
+    engine = validate_engine(engine)
     validate_generation_controls(exaggeration, cfg_weight, temperature)
     requested_language_id, model_language_id = normalize_language_id(language_id)
     prompt_suffix = validate_audio_prompt(audio_prompt)
-    model, backend = resolve_generation_backend(requested_language_id)
+    model, backend = resolve_generation_backend(requested_language_id, engine)
     temp_dir = Path(tempfile.mkdtemp(prefix="chatterbox_", dir=BASE_DIR))
     prompt_path: Path | None = None
     output_path = build_output_path()
@@ -449,11 +505,15 @@ async def generate_audio(
             prompt_path = temp_dir / f"prompt{prompt_suffix}"
             save_upload_with_limit(audio_prompt, prompt_path)
 
-        generate_kwargs = {
-            "exaggeration": exaggeration,
-            "cfg_weight": cfg_weight,
-            "temperature": temperature,
-        }
+        if backend == "turbo":
+            # Turbo ignores exaggeration/cfg_weight; only temperature is effective.
+            generate_kwargs = {"temperature": temperature}
+        else:
+            generate_kwargs = {
+                "exaggeration": exaggeration,
+                "cfg_weight": cfg_weight,
+                "temperature": temperature,
+            }
         if prompt_path:
             generate_kwargs["audio_prompt_path"] = str(prompt_path)
 

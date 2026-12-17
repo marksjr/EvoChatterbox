@@ -56,6 +56,10 @@ Response example:
     { "id": "max", "label": "Balanced stability" },
     { "id": "fast", "label": "Direct processing" }
   ],
+  "engines": [
+    { "id": "auto", "label": "Standard + Multilingual" },
+    { "id": "en-turbo", "label": "Turbo (English)" }
+  ],
   "audio_prompt_max_mb": 15
 }
 ```
@@ -72,6 +76,7 @@ Content type: `multipart/form-data`
 |-------|------|----------|---------|-------------|
 | `text` | string | Yes | — | Text to convert to speech |
 | `language_id` | string | No | `en` | Language code (`en`, `pt`, `es`, `fr`, `de`, `ja`, etc.) |
+| `engine` | string | No | `auto` | Generation engine: `auto` (language-routed backends) or `en-turbo` (Chatterbox-Turbo, English only) |
 | `quality_mode` | string | No | `max` | Processing strategy: `ultra`, `max`, `fast` |
 | `exaggeration` | float | No | `0.5` | Expressive intensity (0.0 to 1.0) |
 | `cfg_weight` | float | No | `0.5` | Generation adherence control (0.0 to 1.0) |
@@ -90,7 +95,7 @@ Content type: `multipart/form-data`
 |--------|-------------|
 | `X-Character-Count` | Number of characters processed |
 | `X-Language-Id` | Language used |
-| `X-Backend` | Backend used (`standard` or `multilingual`) |
+| `X-Backend` | Backend used (`standard`, `multilingual`, or `turbo`) |
 | `X-Device` | Device used (`cuda` or `cpu`) |
 | `X-Quality-Mode` | Quality mode applied |
 | `X-Output-Filename` | Generated filename |
@@ -162,9 +167,23 @@ curl -X POST "http://127.0.0.1:8000/generate" \
   --output chatterbox.wav
 ```
 
+### With Turbo Engine
+
+```bash
+curl -X POST "http://127.0.0.1:8000/generate" \
+  -F "text=Hi there [chuckle], got a minute to chat?" \
+  -F "language_id=en" \
+  -F "engine=en-turbo" \
+  -F "quality_mode=fast" \
+  --output chatterbox.wav
+```
+
 ## Notes
 
 - `en` (English) uses the standard backend; all other languages use the multilingual backend
+- `engine=en-turbo` routes English text to Chatterbox-Turbo (350M, 1-step decoder); requests with non-English `language_id` return `400`
+- Turbo ignores `exaggeration` and `cfg_weight`; only `temperature` is effective on that engine
+- Turbo supports inline paralinguistic tags such as `[laugh]`, `[chuckle]`, and `[cough]`
 - First use of a backend may take longer due to model download and loading
 - `quality_mode` controls text chunking strategy — it does not change the model
 - Each request generates a unique temporary file to avoid conflicts between simultaneous requests

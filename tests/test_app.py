@@ -43,6 +43,12 @@ class FakeMultilingualTTS(FakeModel):
         return cls()
 
 
+class FakeTurboTTS(FakeModel):
+    @classmethod
+    def from_local(cls, ckpt_dir, device: str):
+        return cls()
+
+
 def install_dependency_stubs() -> None:
     fake_torch = types.ModuleType("torch")
     fake_torch.Tensor = FakeTensor
@@ -72,6 +78,9 @@ def install_dependency_stubs() -> None:
     fake_tts = types.ModuleType("chatterbox.tts")
     fake_tts.ChatterboxTTS = FakeStandardTTS
 
+    fake_tts_turbo = types.ModuleType("chatterbox.tts_turbo")
+    fake_tts_turbo.ChatterboxTurboTTS = FakeTurboTTS
+
     sys.modules["torch"] = fake_torch
     sys.modules["torchaudio"] = fake_torchaudio
     sys.modules["huggingface_hub"] = fake_hf
@@ -80,6 +89,7 @@ def install_dependency_stubs() -> None:
     sys.modules["chatterbox.models.s3gen"] = fake_s3gen
     sys.modules["chatterbox.mtl_tts"] = fake_mtl
     sys.modules["chatterbox.tts"] = fake_tts
+    sys.modules["chatterbox.tts_turbo"] = fake_tts_turbo
 
 
 def load_app_module():
@@ -138,6 +148,68 @@ class AppBehaviorTests(unittest.TestCase):
             model, backend = app_module.resolve_generation_backend("pt")
             self.assertIs(model, multilingual_model)
             self.assertEqual(backend, "multilingual")
+
+    def test_validate_engine_rejects_invalid_value(self):
+        with self.assertRaises(app_module.HTTPException) as ctx:
+            app_module.validate_engine("turbo-pro")
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_resolve_generation_backend_routes_turbo_engine(self):
+        turbo_model = object()
+        with patch.object(app_module, "get_turbo_model", return_value=turbo_model):
+            model, backend = app_module.resolve_generation_backend("en", engine="en-turbo")
+            self.assertIs(model, turbo_model)
+            self.assertEqual(backend, "turbo")
+
+    def test_resolve_generation_backend_rejects_non_english_turbo(self):
+        with patch.object(app_module, "get_turbo_model") as turbo_loader:
+            with self.assertRaises(app_module.HTTPException) as ctx:
+                app_module.resolve_generation_backend("pt", engine="en-turbo")
+        self.assertEqual(ctx.exception.status_code, 400)
+        turbo_loader.assert_not_called()
+
+    def test_config_exposes_engines(self):
+        client = TestClient(app_module.app)
+        response = client.get("/config")
+        self.assertEqual(response.status_code, 200)
+        engine_ids = {item["id"] for item in response.json()["engines"]}
+        self.assertEqual(engine_ids, {"auto", "en-turbo"})
+
+    def test_generate_turbo_engine_uses_turbo_backend(self):
+        client = TestClient(app_module.app)
+        fake_model = FakeModel()
+        with patch.object(app_module, "resolve_generation_backend", return_value=(fake_model, "turbo")):
+            response = client.post(
+                "/generate",
+                data={"text": "turbo test [chuckle]", "language_id": "en", "engine": "en-turbo", "quality_mode": "fast"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers.get("X-Backend"), "turbo")
+        self.assertEqual(len(fake_model.generate_calls), 1)
+        kwargs = fake_model.generate_calls[0]["kwargs"]
+        self.assertIn("temperature", kwargs)
+        self.assertNotIn("exaggeration", kwargs)
+        self.assertNotIn("cfg_weight", kwargs)
+
+    def test_generate_turbo_engine_rejects_non_english_language(self):
+        client = TestClient(app_module.app)
+        with patch.object(app_module, "get_turbo_model") as turbo_loader:
+            response = client.post(
+                "/generate",
+                data={"text": "teste", "language_id": "pt", "engine": "en-turbo", "quality_mode": "fast"},
+            )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("English only", response.json()["detail"])
+        turbo_loader.assert_not_called()
+
+    def test_generate_rejects_invalid_engine(self):
+        client = TestClient(app_module.app)
+        response = client.post(
+            "/generate",
+            data={"text": "teste", "language_id": "en", "engine": "turbo-pro", "quality_mode": "fast"},
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Invalid engine", response.json()["detail"])
 
     def test_generate_rejects_invalid_audio_prompt_extension(self):
         client = TestClient(app_module.app)
