@@ -10,3 +10,10 @@ dxdiag.txt
 .installed
 .agent/
 .claude/
+.agents/
+.vscode/
+AGENTS.md
+GEMINI.md
+MAIN.md
+skills-unificadas/
+voices/
